@@ -601,10 +601,15 @@
   }
 
   btnSnap.addEventListener('click', () => {
-    canvasEl.width = videoEl.videoWidth;
-    canvasEl.height = videoEl.videoHeight;
-    canvasEl.getContext('2d').drawImage(videoEl, 0, 0);
-    photoBase64 = canvasEl.toDataURL('image/jpeg', 0.85);
+    // Shrink the selfie before sending (about 60 KB instead of 1 MB+):
+    // uploads are faster on weak mobile data and the server has less to do.
+    const MAX_W = 720;
+    const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+    const scale = vw > MAX_W ? MAX_W / vw : 1;
+    canvasEl.width = Math.round(vw * scale);
+    canvasEl.height = Math.round(vh * scale);
+    canvasEl.getContext('2d').drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+    photoBase64 = canvasEl.toDataURL('image/jpeg', 0.7);
 
     const preview = document.getElementById('preview');
     preview.src = photoBase64;
@@ -715,24 +720,49 @@
       gpsNote.style.display = 'none';
     }
 
-    fetch(WEBAPP_URL, {
-      method: 'POST',
-      body: JSON.stringify({
-        pin: currentPin,
-        type: currentAction,
-        shift: shift,
-        outlet: outlet,
-        project: project,
-        otHours: otHours,
-        photoBase64: photoBase64,
-        lat: coords.lat,
-        lng: coords.lng,
-        deviceTime: new Date().toString()
-      })
-    })
-      .then(r => r.json())
+    // One id per tap: if we have to retry, the server recognises it and
+    // returns the original result instead of recording a second time.
+    const requestId = Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+    const payload = JSON.stringify({
+      requestId: requestId,
+      pin: currentPin,
+      type: currentAction,
+      shift: shift,
+      outlet: outlet,
+      project: project,
+      otHours: otHours,
+      photoBase64: photoBase64,
+      lat: coords.lat,
+      lng: coords.lng,
+      deviceTime: new Date().toString()
+    });
+
+    // Sends the request; if the server says "busy" or the network drops,
+    // waits a little (longer each time, with some randomness so 500 phones
+    // don't all retry at once) and tries again, up to 5 attempts.
+    const RETRY_WAIT = [2000, 4000, 7000, 10000];
+    function send(attempt) {
+      return fetch(WEBAPP_URL, { method: 'POST', body: payload })
+        .then(r => r.json())
+        .then(data => {
+          if (data && data.busy && attempt < RETRY_WAIT.length) return waitThenSend(attempt);
+          return data;
+        }, err => {
+          if (attempt < RETRY_WAIT.length) return waitThenSend(attempt);
+          throw err;
+        });
+    }
+    function waitThenSend(attempt) {
+      gpsNote.style.display = 'block';
+      gpsNote.textContent = 'Busy right now — retrying (' + (attempt + 1) + '/' + RETRY_WAIT.length + ')… please keep this page open.';
+      const wait = RETRY_WAIT[attempt] + Math.floor(Math.random() * 1500);
+      return new Promise(res => setTimeout(res, wait)).then(() => send(attempt + 1));
+    }
+
+    send(0)
       .then(data => {
         setLoading(btn, false, label);
+        if (!coords.lat) {} else { gpsNote.style.display = 'none'; }
         if (!data.ok && data.duplicate) {
           // Already recorded (double-tap, or a retry after a slow network):
           // show where they stand instead of an error.
@@ -762,7 +792,7 @@
       })
       .catch(() => {
         setLoading(btn, false, label);
-        document.getElementById('actionError').textContent = 'Connection error. Try again.';
+        document.getElementById('actionError').textContent = 'Connection problem. Please check your signal and tap Confirm again.';
       });
   });
 
